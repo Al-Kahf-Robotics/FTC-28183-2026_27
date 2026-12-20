@@ -51,11 +51,11 @@ public class RobotHardware {
         backLeft   = hwMap.get(DcMotor.class, "backLeft");
 
         // Set Motor Directions
-        // Most robots require one side's motors to be reversed to drive forward properly.
-        // Reversing the left side motors ensures positive power drives the robot forward.
-        frontLeft.setDirection(DcMotor.Direction.REVERSE);
+        // Since front and back are spinning in opposite directions, the physical mounting of 
+        // the front motors is mirrored compared to the back motors. 
+        frontLeft.setDirection(DcMotor.Direction.FORWARD);
+        frontRight.setDirection(DcMotor.Direction.REVERSE);
         backLeft.setDirection(DcMotor.Direction.REVERSE);
-        frontRight.setDirection(DcMotor.Direction.FORWARD);
         backRight.setDirection(DcMotor.Direction.FORWARD);
 
         // Set zero power behavior to BRAKE so the robot stops quickly when joystick input is zero
