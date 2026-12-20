@@ -14,6 +14,7 @@ import com.qualcomm.robotcore.hardware.HardwareMap;
  * <p>
  * This class can be initialized and reused by both TeleOp (now) and Autonomous (later) OpModes.
  */
+@SuppressWarnings("unused")
 public class RobotHardware {
 
     /* Declare Motor Objects */
@@ -24,9 +25,6 @@ public class RobotHardware {
 
     /* Constants for NeverRest 20 Motors (useful for Autonomous encoder calculations) */
     public static final double NEVERREST_20_TICKS_PER_REV = 537.6; // Encoder ticks per revolution for NeverRest 20
-
-    /* Local reference to HardwareMap */
-    private HardwareMap hwMap = null;
 
     /**
      * Default Constructor
@@ -41,18 +39,14 @@ public class RobotHardware {
      * @param ahwMap Reference to the calling OpMode's HardwareMap
      */
     public void init(HardwareMap ahwMap) {
-        // Save reference to Hardware map
-        hwMap = ahwMap;
-
         // Define and Initialize Motors using the exact configuration tree names
-        frontRight = hwMap.get(DcMotor.class, "frontRight");
-        frontLeft  = hwMap.get(DcMotor.class, "frontLeft");
-        backRight  = hwMap.get(DcMotor.class, "backRight");
-        backLeft   = hwMap.get(DcMotor.class, "backLeft");
+        frontRight = ahwMap.get(DcMotor.class, "frontRight");
+        frontLeft  = ahwMap.get(DcMotor.class, "frontLeft");
+        backRight  = ahwMap.get(DcMotor.class, "backRight");
+        backLeft   = ahwMap.get(DcMotor.class, "backLeft");
 
         // Set Motor Directions
-        // Since front and back are spinning in opposite directions, the physical mounting of 
-        // the front motors is mirrored compared to the back motors. 
+        // Motor directions tuned based on physical mounting orientation:
         frontLeft.setDirection(DcMotor.Direction.FORWARD);
         frontRight.setDirection(DcMotor.Direction.REVERSE);
         backLeft.setDirection(DcMotor.Direction.REVERSE);
@@ -81,26 +75,17 @@ public class RobotHardware {
      * @param yaw     Left/right turn request (Positive = turn clockwise/right, Negative = turn counter-clockwise/left)
      */
     public void driveMecanum(double axial, double lateral, double yaw) {
-        // Combine the joystick inputs to calculate power for each wheel
-        double frontLeftPower  = axial + lateral + yaw;
-        double frontRightPower = axial - lateral - yaw;
-        double backLeftPower   = axial - lateral + yaw;
-        double backRightPower  = axial + lateral - yaw;
+        // Combine joystick inputs to calculate raw wheel power requests
+        double rawFl = axial + lateral + yaw;
+        double rawFr = axial - lateral - yaw;
+        double rawBl = axial - lateral + yaw;
+        double rawBr = axial + lateral - yaw;
 
-        // Normalize motor powers so that no wheel power magnitude exceeds 1.0 (100%)
-        double max = Math.max(Math.abs(frontLeftPower), Math.abs(frontRightPower));
-        max = Math.max(max, Math.abs(backLeftPower));
-        max = Math.max(max, Math.abs(backRightPower));
+        // Determine max magnitude among all requested wheel powers (minimized to 1.0)
+        double max = Math.max(1.0, Math.max(Math.abs(rawFl), Math.max(Math.abs(rawFr), Math.max(Math.abs(rawBl), Math.abs(rawBr)))));
 
-        if (max > 1.0) {
-            frontLeftPower  /= max;
-            frontRightPower /= max;
-            backLeftPower   /= max;
-            backRightPower  /= max;
-        }
-
-        // Send calculated powers to motors
-        setDrivePowers(frontLeftPower, frontRightPower, backLeftPower, backRightPower);
+        // Normalize motor powers so none exceed 1.0 while preserving motion ratios
+        setDrivePowers(rawFl / max, rawFr / max, rawBl / max, rawBr / max);
     }
 
     /**

@@ -12,6 +12,7 @@ import com.qualcomm.robotcore.eventloop.opmode.TeleOp;
  * - Right Stick X: Turn Left / Turn Right
  */
 @TeleOp(name = "Mecanum TeleOp", group = "Linear OpMode")
+@SuppressWarnings("unused")
 public class MecanumTeleOp extends LinearOpMode {
 
     /* Declare Hardware setup object */
