@@ -1,0 +1,863 @@
+package org.firstinspires.ftc.teamcode;
+
+import com.qualcomm.hardware.gobilda.GoBildaPinpointDriver;
+import com.qualcomm.robotcore.eventloop.opmode.LinearOpMode;
+import com.qualcomm.robotcore.eventloop.opmode.TeleOp;
+import com.qualcomm.robotcore.util.ElapsedTime;
+import com.qualcomm.robotcore.util.Range;
+
+import org.firstinspires.ftc.robotcore.external.Telemetry;
+import org.firstinspires.ftc.robotcore.external.navigation.AngleUnit;
+import org.firstinspires.ftc.robotcore.external.navigation.DistanceUnit;
+import org.firstinspires.ftc.robotcore.external.navigation.Pose2D;
+import org.firstinspires.ftc.robotcore.external.navigation.UnnormalizedAngleUnit;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
+
+/**
+ * Dedicated Test & Calibration OpMode for GoBilda Pinpoint Odometry Computer ("DeadWheelOdom").
+ * All linear measurements and pod offsets are displayed in millimeters (mm).
+ * <p>
+ * Movement & Rotation Tests (Gamepad 1 - PlayStation Layout):
+ * - Triangle (△) : Drive Forward 1000 mm (1.0 m)
+ * - Cross    (✕) : Drive Backward 1000 mm (1.0 m)
+ * - Square   (□) : Strafe Left 1000 mm (1.0 m)
+ * - Circle   (○) : Strafe Right 1000 mm (1.0 m)
+ * - R1           : Rotate 360° Clockwise
+ * - R2           : Rotate 360° Counter-Clockwise
+ * <p>
+ * Pod Offset Calibration & Verification:
+ * - D-Pad Up   (▲) : Auto-Calibrate X & Y Pod Offsets (mm) via 720° in-place spin + circle fit
+ * - D-Pad Down (▼) : Verify Pod Offsets via 360° Spin-Drift Audit (checks 180° peak vs 360° end drift)
+ * <p>
+ * Safety & Utility Controls:
+ * - L1 or Any Joystick : Immediately cancel active test (restores offsets if calibration cancelled)
+ * - L2                 : Stop & Reset Position (0, 0, 0°) and Recalibrate IMU
+ */
+@TeleOp(name = "Pinpoint Test & Calibration", group = "Test")
+@SuppressWarnings("unused")
+public class PinpointTestOpMode extends LinearOpMode {
+
+    private enum AutoTest {
+        NONE("IDLE (Manual Drive)", 0.0, 0.0, 0.0, false),
+        FORWARD_1M("Forward 1000 mm (△)", 1000.0, 0.0, 0.0, false),
+        BACKWARD_1M("Backward 1000 mm (✕)", -1000.0, 0.0, 0.0, false),
+        STRAFE_LEFT_1M("Strafe Left 1000 mm (□)", 0.0, 1000.0, 0.0, false),
+        STRAFE_RIGHT_1M("Strafe Right 1000 mm (○)", 0.0, -1000.0, 0.0, false),
+        ROTATE_CW_360("Rotate 360° CW (R1)", 0.0, 0.0, -360.0, true),
+        ROTATE_CCW_360("Rotate 360° CCW (R2)", 0.0, 0.0, 360.0, true),
+        VERIFY_OFFSETS("Verify Offsets 360° (▼)", 0.0, 0.0, 360.0, true),
+        AUTO_CALIBRATE_OFFSETS("Auto-Find Offsets (▲)", 0.0, 0.0, 720.0, true);
+
+        final String label;
+        final double deltaForwardMm;
+        final double deltaLeftMm;
+        final double deltaHeadingDeg;
+        final boolean rotationOnly;
+
+        AutoTest(String label, double deltaForwardMm, double deltaLeftMm, double deltaHeadingDeg, boolean rotationOnly) {
+            this.label = label;
+            this.deltaForwardMm = deltaForwardMm;
+            this.deltaLeftMm = deltaLeftMm;
+            this.deltaHeadingDeg = deltaHeadingDeg;
+            this.rotationOnly = rotationOnly;
+        }
+    }
+
+    private enum CalibStage {
+        ZEROING,
+        SPINNING,
+        BRAKING
+    }
+
+    private static final class CircleFitResult {
+        final double centerXMm;
+        final double centerYMm;
+        final double radiusMm;
+        final double rmsResidualMm;
+
+        CircleFitResult(double centerXMm, double centerYMm, double radiusMm, double rmsResidualMm) {
+            this.centerXMm = centerXMm;
+            this.centerYMm = centerYMm;
+            this.radiusMm = radiusMm;
+            this.rmsResidualMm = rmsResidualMm;
+        }
+    }
+
+    /* Closed-loop motion control constants (units in mm and degrees) */
+    private static final double KP_DRIVE_PER_MM = 0.0016;
+    private static final double KP_STRAFE_PER_MM = 0.0018;
+    private static final double KP_TURN = 0.010;
+    private static final double KD_TURN = 0.0012;
+    private static final double KP_HEADING_HOLD = 0.020;
+
+    private static final double MAX_DRIVE_POWER = 0.45;
+    private static final double MAX_STRAFE_POWER = 0.50;
+    private static final double MAX_TURN_POWER = 0.45;
+    private static final double MAX_HEADING_HOLD_POWER = 0.25;
+    private static final double CALIB_SPIN_POWER = 0.40;
+
+    private static final double MIN_DRIVE_POWER = 0.12;
+    private static final double MIN_STRAFE_POWER = 0.16;
+    private static final double MIN_TURN_POWER = 0.12;
+
+    private static final double LINEAR_TOLERANCE_MM = 15.0;       // 15 mm
+    private static final double HEADING_TOLERANCE_DEG = 2.0;      // 2.0 deg
+    private static final double ROTATION_TOLERANCE_DEG = 2.0;     // 2.0 deg
+
+    private static final double SETTLE_LINEAR_SPEED_MMPS = 80.0;  // 80 mm/s
+    private static final double SETTLE_ANGULAR_SPEED_DPS = 10.0;  // 10 deg/s
+    private static final double SETTLE_TIME_SEC = 0.15;           // 150 ms
+    private static final double SOFT_START_RAMP_SEC = 0.25;       // 250 ms
+    private static final double MOVE_TIMEOUT_SEC = 6.5;           // 6.5 s max for 1m / 360° tests
+    private static final double CALIB_TIMEOUT_SEC = 10.0;         // 10.0 s max for 720° calibration
+    private static final double CALIB_ZERO_WAIT_SEC = 0.20;       // 200 ms I2C settle wait
+    private static final double CALIB_BRAKE_WAIT_SEC = 0.20;      // 200 ms stop wait before solving
+    private static final double CALIB_TARGET_TURN_DEG = 720.0;    // 2 full rotations
+    private static final double STICK_CANCEL_THRESHOLD = 0.15;
+
+    /* Offset verification quality thresholds (in mm of peak drift during 360° spin) */
+    private static final double VERIFY_PASS_MAX_DRIFT_MM = 25.0;
+    private static final double VERIFY_WARN_MAX_DRIFT_MM = 45.0;
+
+    /* HTML color palette for dark Driver Station theme */
+    private static final String COLOR_HEADER = "#4FC3F7";
+    private static final String COLOR_GOOD   = "#69F0AE";
+    private static final String COLOR_WARN   = "#FFD54F";
+    private static final String COLOR_BAD    = "#FF5252";
+    private static final String COLOR_MUTED  = "#B0BEC5";
+
+    private final RobotHardware robot = new RobotHardware();
+    private final ElapsedTime testTimer = new ElapsedTime();
+    private final ElapsedTime settleTimer = new ElapsedTime();
+    private final List<double[]> calibSamplesMm = new ArrayList<>();
+
+    private AutoTest activeTest = AutoTest.NONE;
+    private CalibStage calibStage = CalibStage.ZEROING;
+    private boolean isSettling = false;
+
+    /* Active & calibrated offset tracking (cached so we don't poll extra I2C registers every loop) */
+    private double activeXOffsetMm = -40.0;
+    private double activeYOffsetMm = -100.0;
+    private double backupXOffsetMm = -40.0;
+    private double backupYOffsetMm = -100.0;
+    private String calibratedCodeHint = "";
+
+    /* Persistent result summary lines for the Driver Station card */
+    private String lastResultTitleHtml = "<font color='#B0BEC5'>No test run yet</font>";
+    private String lastResultDetailHtml = "";
+
+    /* Starting & target pose for active maneuver */
+    private double startXMm = 0.0;
+    private double startYMm = 0.0;
+    private double startHeadingDeg = 0.0;
+
+    private double targetXMm = 0.0;
+    private double targetYMm = 0.0;
+    private double targetHeadingDeg = 0.0;
+
+    /* Live progress & diagnostics for active maneuver */
+    private double activeProgress01 = 0.0;
+    private double remForwardMm = 0.0;
+    private double remLeftMm = 0.0;
+    private double remHeadingDeg = 0.0;
+
+    /* Verify-offsets live tracking */
+    private double verifyLiveDriftMm = 0.0;
+    private double verifyPeakDriftMm = 0.0;
+    private double verifyDrift180Mm = 0.0;
+    private double verifyClosest180DiffDeg = 999.0;
+
+    /* Auto-calibration live tracking */
+    private double calibTurnedDeg = 0.0;
+
+    @Override
+    public void runOpMode() {
+        telemetry.setDisplayFormat(Telemetry.DisplayFormat.HTML);
+        telemetry.setMsTransmissionInterval(80);
+
+        robot.init(hardwareMap);
+
+        if (robot.pinpoint != null) {
+            activeXOffsetMm = robot.pinpoint.getXOffset(DistanceUnit.MM);
+            activeYOffsetMm = robot.pinpoint.getYOffset(DistanceUnit.MM);
+        }
+
+        while (opModeInInit()) {
+            if (robot.pinpoint != null) {
+                robot.updateOdometry();
+            }
+            renderInitTelemetry();
+            sleep(50);
+        }
+
+        // Clear any button presses from INIT (e.g. Options/Start + Cross/A gamepad assignment)
+        gamepad1.resetEdgeDetection();
+
+        while (opModeIsActive()) {
+            robot.updateOdometry();
+
+            // Read all button edge events once per loop so no button stays stale-latched
+            boolean trianglePressed = gamepad1.triangleWasPressed();
+            boolean crossPressed    = gamepad1.crossWasPressed();
+            boolean squarePressed   = gamepad1.squareWasPressed();
+            boolean circlePressed   = gamepad1.circleWasPressed();
+            boolean r1Pressed       = gamepad1.rightBumperWasPressed();
+            boolean r2Pressed       = gamepad1.rightTriggerWasPressed();
+            boolean dpadUpPressed   = gamepad1.dpadUpWasPressed();
+            boolean dpadDownPressed = gamepad1.dpadDownWasPressed();
+            boolean l1Pressed       = gamepad1.leftBumperWasPressed();
+            boolean l2Pressed       = gamepad1.leftTriggerWasPressed();
+
+            double stickAxial   = -gamepad1.left_stick_y;
+            double stickLateral =  gamepad1.left_stick_x;
+            double stickYaw     =  gamepad1.right_stick_x;
+            boolean stickMoved  = Math.abs(stickAxial) > STICK_CANCEL_THRESHOLD
+                    || Math.abs(stickLateral) > STICK_CANCEL_THRESHOLD
+                    || Math.abs(stickYaw) > STICK_CANCEL_THRESHOLD;
+
+            // L2: Stop any active test and reset Position & IMU
+            if (l2Pressed) {
+                if (activeTest != AutoTest.NONE) {
+                    cancelActiveTest("CANCELLED (IMU Reset)");
+                } else {
+                    robot.stop();
+                }
+                if (robot.pinpoint != null) {
+                    robot.pinpoint.resetPosAndIMU();
+                    lastResultTitleHtml = colorBold(COLOR_HEADER, "Reset Pos &amp; IMU to (0, 0, 0°)");
+                    lastResultDetailHtml = "Keep robot stationary until status is READY.";
+                }
+            } else if (activeTest != AutoTest.NONE) {
+                // Cancel active test on L1 or manual joystick input
+                if (l1Pressed || stickMoved) {
+                    cancelActiveTest("CANCELLED");
+                } else if (activeTest == AutoTest.AUTO_CALIBRATE_OFFSETS) {
+                    runAutoCalibrationStep();
+                } else {
+                    runMotionTestStep();
+                }
+            } else {
+                // Idle: trigger automated test or allow manual joystick driving
+                if (dpadUpPressed) {
+                    startAutoCalibration();
+                } else if (dpadDownPressed) {
+                    startMotionTest(AutoTest.VERIFY_OFFSETS);
+                } else if (trianglePressed) {
+                    startMotionTest(AutoTest.FORWARD_1M);
+                } else if (crossPressed) {
+                    startMotionTest(AutoTest.BACKWARD_1M);
+                } else if (squarePressed) {
+                    startMotionTest(AutoTest.STRAFE_LEFT_1M);
+                } else if (circlePressed) {
+                    startMotionTest(AutoTest.STRAFE_RIGHT_1M);
+                } else if (r1Pressed) {
+                    startMotionTest(AutoTest.ROTATE_CW_360);
+                } else if (r2Pressed) {
+                    startMotionTest(AutoTest.ROTATE_CCW_360);
+                } else {
+                    robot.driveMecanum(stickAxial, stickLateral, stickYaw);
+                }
+            }
+
+            renderRunningTelemetry();
+        }
+
+        robot.stop();
+    }
+
+    /**
+     * Checks whether Pinpoint is missing or not in READY state before starting an automated maneuver.
+     */
+    private boolean isPinpointNotReady() {
+        if (robot.pinpoint == null) {
+            robot.stop();
+            lastResultTitleHtml = colorBold(COLOR_BAD, "Blocked: Pinpoint NOT FOUND");
+            lastResultDetailHtml = "Check 'DeadWheelOdom' in Hardware Map.";
+            return true;
+        }
+        GoBildaPinpointDriver.DeviceStatus status = robot.pinpoint.getDeviceStatus();
+        if (status != GoBildaPinpointDriver.DeviceStatus.READY) {
+            robot.stop();
+            lastResultTitleHtml = colorBold(COLOR_WARN, "Blocked: Pinpoint is " + status);
+            lastResultDetailHtml = "Wait for READY or check pod cables.";
+            return true;
+        }
+        return false;
+    }
+
+    /**
+     * Starts a 1000 mm linear test, 360° rotation test, or 360° offset-verification spin.
+     */
+    private void startMotionTest(AutoTest test) {
+        if (isPinpointNotReady()) {
+            return;
+        }
+
+        startXMm = robot.pinpoint.getPosX(DistanceUnit.MM);
+        startYMm = robot.pinpoint.getPosY(DistanceUnit.MM);
+        startHeadingDeg = robot.pinpoint.getHeading(UnnormalizedAngleUnit.DEGREES);
+        double startRad = Math.toRadians(startHeadingDeg);
+
+        targetXMm = startXMm + (test.deltaForwardMm * Math.cos(startRad)) - (test.deltaLeftMm * Math.sin(startRad));
+        targetYMm = startYMm + (test.deltaForwardMm * Math.sin(startRad)) + (test.deltaLeftMm * Math.cos(startRad));
+        targetHeadingDeg = startHeadingDeg + test.deltaHeadingDeg;
+
+        verifyLiveDriftMm = 0.0;
+        verifyPeakDriftMm = 0.0;
+        verifyDrift180Mm = 0.0;
+        verifyClosest180DiffDeg = 999.0;
+
+        activeProgress01 = 0.0;
+        activeTest = test;
+        isSettling = false;
+        testTimer.reset();
+        settleTimer.reset();
+    }
+
+    /**
+     * Starts the 720° in-place spin procedure to automatically compute X and Y pod offsets in mm.
+     */
+    private void startAutoCalibration() {
+        if (isPinpointNotReady()) {
+            return;
+        }
+
+        robot.stop();
+        backupXOffsetMm = activeXOffsetMm;
+        backupYOffsetMm = activeYOffsetMm;
+
+        // Zero offsets and position so Pinpoint tracks the raw intersection of the two pods
+        robot.pinpoint.setOffsets(0.0, 0.0, DistanceUnit.MM);
+        robot.pinpoint.setPosition(new Pose2D(DistanceUnit.MM, 0.0, 0.0, AngleUnit.RADIANS, 0.0));
+
+        calibSamplesMm.clear();
+        calibTurnedDeg = 0.0;
+        activeProgress01 = 0.0;
+        calibStage = CalibStage.ZEROING;
+        activeTest = AutoTest.AUTO_CALIBRATE_OFFSETS;
+        testTimer.reset();
+        settleTimer.reset();
+    }
+
+    /**
+     * Executes one non-blocking step of the 720° Auto-Offset Calibration state machine.
+     */
+    private void runAutoCalibrationStep() {
+        if (robot.pinpoint == null || robot.pinpoint.getDeviceStatus() != GoBildaPinpointDriver.DeviceStatus.READY) {
+            cancelActiveTest("ABORTED (Pinpoint Fault)");
+            return;
+        }
+        if (testTimer.seconds() > CALIB_TIMEOUT_SEC) {
+            cancelActiveTest("TIMEOUT (Turned " + Math.round(calibTurnedDeg) + "°)");
+            return;
+        }
+
+        switch (calibStage) {
+            case ZEROING:
+                robot.stop();
+                // Allow ~200 ms for the zeroed offsets & pose to take effect across I2C
+                if (settleTimer.seconds() >= CALIB_ZERO_WAIT_SEC) {
+                    startXMm = robot.pinpoint.getPosX(DistanceUnit.MM);
+                    startYMm = robot.pinpoint.getPosY(DistanceUnit.MM);
+                    startHeadingDeg = robot.pinpoint.getHeading(UnnormalizedAngleUnit.DEGREES);
+                    calibStage = CalibStage.SPINNING;
+                    settleTimer.reset();
+                }
+                break;
+
+            case SPINNING:
+                double curXMm = robot.pinpoint.getPosX(DistanceUnit.MM);
+                double curYMm = robot.pinpoint.getPosY(DistanceUnit.MM);
+                double curHeadingDeg = robot.pinpoint.getHeading(UnnormalizedAngleUnit.DEGREES);
+
+                // Express (X, Y) in the initial heading frame so initial pose is identically (0, 0, 0°)
+                double dx = curXMm - startXMm;
+                double dy = curYMm - startYMm;
+                double startRad = Math.toRadians(startHeadingDeg);
+                double relXMm = (dx * Math.cos(startRad)) + (dy * Math.sin(startRad));
+                double relYMm = (-dx * Math.sin(startRad)) + (dy * Math.cos(startRad));
+                calibSamplesMm.add(new double[]{relXMm, relYMm});
+
+                calibTurnedDeg = Math.abs(curHeadingDeg - startHeadingDeg);
+                activeProgress01 = Range.clip(calibTurnedDeg / CALIB_TARGET_TURN_DEG, 0.0, 1.0);
+
+                if (calibTurnedDeg >= CALIB_TARGET_TURN_DEG) {
+                    robot.stop();
+                    calibStage = CalibStage.BRAKING;
+                    settleTimer.reset();
+                } else {
+                    // Smooth ramp-up CCW spin in place (driveMecanum negative yaw = CCW)
+                    double ramp = Range.clip(0.30 + 0.70 * (settleTimer.seconds() / SOFT_START_RAMP_SEC), 0.30, 1.0);
+                    robot.driveMecanum(0.0, 0.0, -CALIB_SPIN_POWER * ramp);
+                }
+                break;
+
+            case BRAKING:
+                robot.stop();
+                if (settleTimer.seconds() >= CALIB_BRAKE_WAIT_SEC) {
+                    completeAutoCalibration();
+                }
+                break;
+        }
+    }
+
+    /**
+     * Solves the least-squares circle fit on the recorded 720° spin samples and applies offsets live.
+     */
+    private void completeAutoCalibration() {
+        robot.stop();
+        if (calibSamplesMm.size() < 40) {
+            restoreBackupOffsets();
+            lastResultTitleHtml = colorBold(COLOR_BAD, "Auto-Offsets FAILED (Too few samples)");
+            lastResultDetailHtml = "Recorded only " + calibSamplesMm.size() + " samples; restored previous offsets.";
+            activeTest = AutoTest.NONE;
+            return;
+        }
+
+        CircleFitResult fit = fitCircleMm(calibSamplesMm);
+        if (fit == null || Double.isNaN(fit.radiusMm) || fit.radiusMm > 450.0 || fit.rmsResidualMm > 25.0) {
+            restoreBackupOffsets();
+            String reason = (fit == null) ? "Collinear motion"
+                    : String.format(Locale.US, "Radius %.0f mm, Fit RMS %.1f mm", fit.radiusMm, fit.rmsResidualMm);
+            lastResultTitleHtml = colorBold(COLOR_BAD, "Auto-Offsets REJECTED (Robot shifted)");
+            lastResultDetailHtml = reason + " — ensure clear space &amp; retry.";
+            activeTest = AutoTest.NONE;
+            return;
+        }
+
+        // Circle center (cx, cy) in initial robot frame gives true offsets: xOffset = -cy, yOffset = -cx
+        activeXOffsetMm = -fit.centerYMm;
+        activeYOffsetMm = -fit.centerXMm;
+
+        robot.pinpoint.setOffsets(activeXOffsetMm, activeYOffsetMm, DistanceUnit.MM);
+        robot.pinpoint.setPosition(new Pose2D(DistanceUnit.MM, 0.0, 0.0, AngleUnit.RADIANS, 0.0));
+
+        calibratedCodeHint = String.format(
+                Locale.US,
+                "pinpoint.setOffsets(%.1f, %.1f, DistanceUnit.MM);",
+                activeXOffsetMm, activeYOffsetMm
+        );
+
+        String fitColor = (fit.rmsResidualMm <= 12.0) ? COLOR_GOOD : COLOR_WARN;
+        lastResultTitleHtml = colorBold(fitColor, String.format(
+                Locale.US,
+                "Calibrated! X = %+.1f mm | Y = %+.1f mm",
+                activeXOffsetMm, activeYOffsetMm
+        ));
+        lastResultDetailHtml = String.format(
+                Locale.US,
+                "Fit RMS: %.1f mm (%d pts) • Press ▼ to verify!",
+                fit.rmsResidualMm, calibSamplesMm.size()
+        );
+
+        activeTest = AutoTest.NONE;
+    }
+
+    /**
+     * Least-squares Kasa circle fit returning (centerX, centerY, radius, rmsResidual) in mm.
+     */
+    private static CircleFitResult fitCircleMm(List<double[]> points) {
+        int n = points.size();
+        double sumX = 0.0;
+        double sumY = 0.0;
+        for (double[] p : points) {
+            sumX += p[0];
+            sumY += p[1];
+        }
+        double meanX = sumX / n;
+        double meanY = sumY / n;
+
+        double suu = 0.0;
+        double suv = 0.0;
+        double svv = 0.0;
+        double su = 0.0;
+        double sv = 0.0;
+        double maxDistFromMean = 0.0;
+
+        for (double[] p : points) {
+            double u = p[0] - meanX;
+            double v = p[1] - meanY;
+            double r2 = (u * u) + (v * v);
+            maxDistFromMean = Math.max(maxDistFromMean, Math.sqrt(r2));
+            suu += u * u;
+            suv += u * v;
+            svv += v * v;
+            su += u * r2;
+            sv += v * r2;
+        }
+
+        // Handle dead-center pods (< 3 mm spread across 2 full rotations)
+        if (maxDistFromMean < 3.0) {
+            return new CircleFitResult(0.0, 0.0, 0.0, maxDistFromMean);
+        }
+
+        double det = 2.0 * ((suu * svv) - (suv * suv));
+        if (Math.abs(det) < 1e-6) {
+            return null;
+        }
+
+        double uc = ((su * svv) - (sv * suv)) / det;
+        double vc = ((sv * suu) - (su * suv)) / det;
+        double centerX = meanX + uc;
+        double centerY = meanY + vc;
+        double radius = Math.sqrt((uc * uc) + (vc * vc) + ((suu + svv) / n));
+
+        double sqResidualSum = 0.0;
+        for (double[] p : points) {
+            double residual = Math.hypot(p[0] - centerX, p[1] - centerY) - radius;
+            sqResidualSum += residual * residual;
+        }
+        return new CircleFitResult(centerX, centerY, radius, Math.sqrt(sqResidualSum / n));
+    }
+
+    /**
+     * Executes one control-loop iteration for linear (1000 mm), rotation (360°), or offset-verify tests.
+     */
+    private void runMotionTestStep() {
+        if (robot.pinpoint == null || robot.pinpoint.getDeviceStatus() != GoBildaPinpointDriver.DeviceStatus.READY) {
+            finishMotionTest("ABORTED (Pinpoint Fault)");
+            return;
+        }
+        if (testTimer.seconds() > MOVE_TIMEOUT_SEC) {
+            finishMotionTest("TIMEOUT");
+            return;
+        }
+
+        double curXMm = robot.pinpoint.getPosX(DistanceUnit.MM);
+        double curYMm = robot.pinpoint.getPosY(DistanceUnit.MM);
+        double curHeadingDeg = robot.pinpoint.getHeading(UnnormalizedAngleUnit.DEGREES);
+        double curRad = Math.toRadians(curHeadingDeg);
+
+        double linearSpeedMmps = Math.hypot(
+                robot.pinpoint.getVelX(DistanceUnit.MM),
+                robot.pinpoint.getVelY(DistanceUnit.MM)
+        );
+        double headingVelDps = robot.pinpoint.getHeadingVelocity(UnnormalizedAngleUnit.DEGREES);
+
+        // Project field position error onto the robot's current body axes (+forward, +left)
+        double dxFieldMm = targetXMm - curXMm;
+        double dyFieldMm = targetYMm - curYMm;
+        double errForwardMm = (dxFieldMm * Math.cos(curRad)) + (dyFieldMm * Math.sin(curRad));
+        double errLeftMm    = (-dxFieldMm * Math.sin(curRad)) + (dyFieldMm * Math.cos(curRad));
+        double errHeadingDeg = targetHeadingDeg - curHeadingDeg; // + = CCW needed, - = CW needed
+
+        remForwardMm = errForwardMm;
+        remLeftMm = errLeftMm;
+        remHeadingDeg = errHeadingDeg;
+
+        // Track drift metrics during D-Pad Down offset verification spin
+        if (activeTest == AutoTest.VERIFY_OFFSETS) {
+            verifyLiveDriftMm = Math.hypot(curXMm - startXMm, curYMm - startYMm);
+            verifyPeakDriftMm = Math.max(verifyPeakDriftMm, verifyLiveDriftMm);
+            double turnedDeg = Math.abs(curHeadingDeg - startHeadingDeg);
+            double diffFrom180 = Math.abs(turnedDeg - 180.0);
+            if (diffFrom180 < verifyClosest180DiffDeg) {
+                verifyClosest180DiffDeg = diffFrom180;
+                verifyDrift180Mm = verifyLiveDriftMm;
+            }
+        }
+
+        // Update progress bar percentage
+        if (activeTest.rotationOnly) {
+            double totalTurn = Math.abs(activeTest.deltaHeadingDeg);
+            activeProgress01 = Range.clip(1.0 - (Math.abs(errHeadingDeg) / totalTurn), 0.0, 1.0);
+        } else {
+            double totalDistMm = Math.hypot(activeTest.deltaForwardMm, activeTest.deltaLeftMm);
+            double remDistMm = Math.hypot(errForwardMm, errLeftMm);
+            activeProgress01 = Range.clip(1.0 - (remDistMm / totalDistMm), 0.0, 1.0);
+        }
+
+        boolean atTarget;
+        if (activeTest.rotationOnly) {
+            atTarget = Math.abs(errHeadingDeg) <= ROTATION_TOLERANCE_DEG
+                    && Math.abs(headingVelDps) <= SETTLE_ANGULAR_SPEED_DPS;
+        } else {
+            atTarget = Math.abs(errForwardMm) <= LINEAR_TOLERANCE_MM
+                    && Math.abs(errLeftMm) <= LINEAR_TOLERANCE_MM
+                    && Math.abs(errHeadingDeg) <= HEADING_TOLERANCE_DEG
+                    && linearSpeedMmps <= SETTLE_LINEAR_SPEED_MMPS;
+        }
+
+        if (atTarget) {
+            robot.stop();
+            if (!isSettling) {
+                isSettling = true;
+                settleTimer.reset();
+            } else if (settleTimer.seconds() >= SETTLE_TIME_SEC) {
+                finishMotionTest("DONE");
+            }
+            return;
+        }
+        isSettling = false;
+
+        // Smooth ramp-up over the first 250 ms to avoid wheel slip on start
+        double rampScale = Range.clip(0.25 + 0.75 * (testTimer.seconds() / SOFT_START_RAMP_SEC), 0.25, 1.0);
+
+        if (activeTest.rotationOnly) {
+            double yaw = computeRotationYaw(errHeadingDeg, headingVelDps, MAX_TURN_POWER * rampScale);
+            robot.driveMecanum(0.0, 0.0, yaw);
+        } else {
+            double axial = computeLinearCommand(
+                    errForwardMm, KP_DRIVE_PER_MM, MAX_DRIVE_POWER * rampScale, MIN_DRIVE_POWER, linearSpeedMmps);
+            // driveMecanum lateral: + = right, - = left (opposite sign of +left errLeftMm)
+            double lateral = computeLinearCommand(
+                    -errLeftMm, KP_STRAFE_PER_MM, MAX_STRAFE_POWER * rampScale, MIN_STRAFE_POWER, linearSpeedMmps);
+            double yaw = computeHeadingHoldYaw(errHeadingDeg, headingVelDps);
+            robot.driveMecanum(axial, lateral, yaw);
+        }
+    }
+
+    private double computeLinearCommand(
+            double signedErrorMm, double kpPerMm, double maxPower, double minPower, double linearSpeedMmps) {
+        if (Math.abs(signedErrorMm) <= LINEAR_TOLERANCE_MM) {
+            return 0.0;
+        }
+        double cmd = Range.clip(kpPerMm * signedErrorMm, -maxPower, maxPower);
+        if (linearSpeedMmps < SETTLE_LINEAR_SPEED_MMPS && Math.abs(cmd) < minPower) {
+            return Math.copySign(minPower, signedErrorMm);
+        }
+        return cmd;
+    }
+
+    private double computeRotationYaw(double errHeadingDeg, double headingVelDps, double maxTurnPower) {
+        if (Math.abs(errHeadingDeg) <= ROTATION_TOLERANCE_DEG) {
+            return 0.0;
+        }
+        double ccwEffort = (KP_TURN * errHeadingDeg) - (KD_TURN * headingVelDps);
+        // driveMecanum yaw: positive = clockwise, negative = counter-clockwise
+        double yaw = -Range.clip(ccwEffort, -maxTurnPower, maxTurnPower);
+        if (Math.abs(headingVelDps) < 15.0 && Math.abs(yaw) < MIN_TURN_POWER) {
+            return Math.copySign(MIN_TURN_POWER, -errHeadingDeg);
+        }
+        return yaw;
+    }
+
+    private double computeHeadingHoldYaw(double errHeadingDeg, double headingVelDps) {
+        if (Math.abs(errHeadingDeg) <= 1.0) {
+            return 0.0;
+        }
+        double ccwHold = (KP_HEADING_HOLD * errHeadingDeg) - (KD_TURN * headingVelDps);
+        return -Range.clip(ccwHold, -MAX_HEADING_HOLD_POWER, MAX_HEADING_HOLD_POWER);
+    }
+
+    /**
+     * Cancels any active maneuver and restores previous pod offsets if calibration was interrupted.
+     */
+    private void cancelActiveTest(String reason) {
+        robot.stop();
+        if (activeTest == AutoTest.AUTO_CALIBRATE_OFFSETS) {
+            restoreBackupOffsets();
+            lastResultTitleHtml = colorBold(COLOR_WARN, "Auto-Offsets " + reason);
+            lastResultDetailHtml = String.format(
+                    Locale.US, "Restored offsets: X = %.1f mm, Y = %.1f mm", activeXOffsetMm, activeYOffsetMm);
+            activeTest = AutoTest.NONE;
+            isSettling = false;
+        } else {
+            finishMotionTest(reason);
+        }
+    }
+
+    private void restoreBackupOffsets() {
+        activeXOffsetMm = backupXOffsetMm;
+        activeYOffsetMm = backupYOffsetMm;
+        if (robot.pinpoint != null) {
+            robot.pinpoint.setOffsets(activeXOffsetMm, activeYOffsetMm, DistanceUnit.MM);
+        }
+    }
+
+    /**
+     * Stops the drivetrain and formats the Driver Station result card in mm and degrees.
+     */
+    private void finishMotionTest(String outcome) {
+        robot.stop();
+        String badgeColor = "DONE".equals(outcome) ? COLOR_GOOD
+                : (outcome.startsWith("CANCELLED") ? COLOR_WARN : COLOR_BAD);
+
+        if (robot.pinpoint != null) {
+            double endXMm = robot.pinpoint.getPosX(DistanceUnit.MM);
+            double endYMm = robot.pinpoint.getPosY(DistanceUnit.MM);
+            double endHeadingDeg = robot.pinpoint.getHeading(UnnormalizedAngleUnit.DEGREES);
+
+            double dxFieldMm = endXMm - startXMm;
+            double dyFieldMm = endYMm - startYMm;
+            double startRad = Math.toRadians(startHeadingDeg);
+
+            double movedFwdMm  = (dxFieldMm * Math.cos(startRad)) + (dyFieldMm * Math.sin(startRad));
+            double movedLeftMm = (-dxFieldMm * Math.sin(startRad)) + (dyFieldMm * Math.cos(startRad));
+            double movedHdgDeg = endHeadingDeg - startHeadingDeg;
+
+            if (activeTest == AutoTest.VERIFY_OFFSETS && "DONE".equals(outcome)) {
+                double endDriftMm = Math.hypot(dxFieldMm, dyFieldMm);
+                verifyPeakDriftMm = Math.max(verifyPeakDriftMm, endDriftMm);
+
+                String verdict;
+                String verdictColor;
+                if (verifyPeakDriftMm <= VERIFY_PASS_MAX_DRIFT_MM) {
+                    verdict = "PASS — OFFSETS GREAT";
+                    verdictColor = COLOR_GOOD;
+                } else if (verifyPeakDriftMm <= VERIFY_WARN_MAX_DRIFT_MM) {
+                    verdict = "OK — MINOR DRIFT/SLIP";
+                    verdictColor = COLOR_WARN;
+                } else {
+                    verdict = String.format(Locale.US, "RE-TUNE (Est err ~%.0f mm)", verifyPeakDriftMm / 2.0);
+                    verdictColor = COLOR_BAD;
+                }
+
+                lastResultTitleHtml = "Verify 360°: " + colorBold(verdictColor, verdict);
+                lastResultDetailHtml = mono(String.format(
+                        Locale.US,
+                        "180°: %.1f mm | Peak: %.1f mm | End: %.1f mm",
+                        verifyDrift180Mm, verifyPeakDriftMm, endDriftMm
+                ));
+            } else {
+                lastResultTitleHtml = activeTest.label + " " + colorBold(badgeColor, "[" + outcome + "]");
+                lastResultDetailHtml = mono(String.format(
+                        Locale.US,
+                        "ΔFwd %+.1f mm | ΔLeft %+.1f mm | ΔHdg %+.1f°",
+                        movedFwdMm, movedLeftMm, movedHdgDeg
+                ));
+            }
+        } else {
+            lastResultTitleHtml = activeTest.label + " " + colorBold(badgeColor, "[" + outcome + "]");
+            lastResultDetailHtml = "";
+        }
+
+        activeTest = AutoTest.NONE;
+        isSettling = false;
+    }
+
+    /**
+     * Renders clean INIT screen while waiting for PLAY.
+     */
+    private void renderInitTelemetry() {
+        telemetry.addLine(sectionHeader("PINPOINT TEST &amp; CALIBRATION"));
+        if (robot.pinpoint == null) {
+            telemetry.addLine("Sensor  : " + colorBold(COLOR_BAD, "NOT FOUND ('DeadWheelOdom')"));
+        } else {
+            GoBildaPinpointDriver.DeviceStatus status = robot.pinpoint.getDeviceStatus();
+            String sColor = (status == GoBildaPinpointDriver.DeviceStatus.READY) ? COLOR_GOOD : COLOR_WARN;
+            telemetry.addLine("Sensor  : " + colorBold(sColor, status.toString())
+                    + mono(String.format(Locale.US, " (%.0f Hz)", robot.pinpoint.getFrequency())));
+            telemetry.addLine("Offsets : " + mono(String.format(
+                    Locale.US, "X = %+.1f mm | Y = %+.1f mm", activeXOffsetMm, activeYOffsetMm)));
+        }
+        telemetry.addLine("");
+        telemetry.addLine(colorBold(COLOR_GOOD, "▶ Press PLAY to start testing"));
+        telemetry.update();
+    }
+
+    /**
+     * Renders structured, color-coded Driver Station telemetry in mm during OpMode execution.
+     */
+    private void renderRunningTelemetry() {
+        telemetry.addLine(sectionHeader("PINPOINT ODOMETRY SUITE (mm)"));
+
+        // 1. Sensor & Offset Header
+        if (robot.pinpoint != null) {
+            GoBildaPinpointDriver.DeviceStatus status = robot.pinpoint.getDeviceStatus();
+            String sColor = (status == GoBildaPinpointDriver.DeviceStatus.READY) ? COLOR_GOOD
+                    : (status == GoBildaPinpointDriver.DeviceStatus.CALIBRATING ? COLOR_WARN : COLOR_BAD);
+            telemetry.addLine("Sensor  : " + colorBold(sColor, status.toString())
+                    + mono(String.format(Locale.US, " (%.0f Hz)", robot.pinpoint.getFrequency())));
+            telemetry.addLine("Offsets : " + mono(String.format(
+                    Locale.US, "X = %+.1f mm | Y = %+.1f mm", activeXOffsetMm, activeYOffsetMm)));
+        } else {
+            telemetry.addLine("Sensor  : " + colorBold(COLOR_BAD, "NOT FOUND ('DeadWheelOdom')"));
+        }
+
+        // 2. Active Mode / Progress Banner
+        if (activeTest != AutoTest.NONE) {
+            telemetry.addLine("Mode    : " + colorBold(COLOR_HEADER, "▶ " + activeTest.label));
+            telemetry.addLine("Progress: " + colorBold(COLOR_HEADER, buildProgressBar(activeProgress01))
+                    + mono(String.format(Locale.US, " (%.1fs)", testTimer.seconds())));
+
+            if (activeTest == AutoTest.AUTO_CALIBRATE_OFFSETS) {
+                telemetry.addLine("Spin    : " + mono(String.format(
+                        Locale.US, "%.0f° / %.0f° (%d samples)",
+                        calibTurnedDeg, CALIB_TARGET_TURN_DEG, calibSamplesMm.size())));
+            } else if (activeTest == AutoTest.VERIFY_OFFSETS) {
+                telemetry.addLine("Drift   : " + mono(String.format(
+                        Locale.US, "Now %.1f mm | Peak %.1f mm | Rem %+.1f°",
+                        verifyLiveDriftMm, verifyPeakDriftMm, remHeadingDeg)));
+            } else {
+                telemetry.addLine("Remain  : " + mono(String.format(
+                        Locale.US, "Fwd %+.0f mm | Left %+.0f mm | Hdg %+.1f°",
+                        remForwardMm, remLeftMm, remHeadingDeg)));
+            }
+            telemetry.addLine(colorBold(COLOR_WARN, "▶▶ Press L1 or move sticks to STOP ◀◀"));
+        } else {
+            telemetry.addLine("Mode    : " + colorBold(COLOR_GOOD, "IDLE") + " (Manual Joystick Drive)");
+        }
+
+        // 3. Live Pose Card (in mm)
+        if (robot.pinpoint != null) {
+            Pose2D pose = robot.getPose();
+            double unwrappedDeg = robot.pinpoint.getHeading(UnnormalizedAngleUnit.DEGREES);
+
+            telemetry.addLine(sectionHeader("LIVE POSE"));
+            telemetry.addLine(mono(String.format(
+                    Locale.US, "X (Fwd) : %+8.1f mm  (%+6.2f in)",
+                    pose.getX(DistanceUnit.MM), pose.getX(DistanceUnit.INCH))));
+            telemetry.addLine(mono(String.format(
+                    Locale.US, "Y (Left): %+8.1f mm  (%+6.2f in)",
+                    pose.getY(DistanceUnit.MM), pose.getY(DistanceUnit.INCH))));
+            telemetry.addLine(mono(String.format(
+                    Locale.US, "Heading : %+8.2f°    (Total %+.1f°)",
+                    pose.getHeading(AngleUnit.DEGREES), unwrappedDeg)));
+            telemetry.addLine(mono(String.format(
+                    Locale.US, "Ticks   : X = %d | Y = %d",
+                    robot.pinpoint.getEncoderX(), robot.pinpoint.getEncoderY())));
+        }
+
+        // 4. Last Test Result & Calibrated Code Snippet
+        telemetry.addLine(sectionHeader("LAST RESULT"));
+        telemetry.addLine(lastResultTitleHtml);
+        if (!lastResultDetailHtml.isEmpty()) {
+            telemetry.addLine(lastResultDetailHtml);
+        }
+        if (!calibratedCodeHint.isEmpty()) {
+            telemetry.addLine("<font color='" + COLOR_GOOD + "'><tt>" + calibratedCodeHint + "</tt></font>");
+        }
+
+        // 5. Compact Control Legend (shown when idle so running view stays focused)
+        if (activeTest == AutoTest.NONE) {
+            telemetry.addLine(sectionHeader("CONTROLS (GAMEPAD 1)"));
+            telemetry.addLine(muted("Move 1m : ") + mono("△ Fwd | ✕ Back | □ Left | ○ Right"));
+            telemetry.addLine(muted("Rotate  : ") + mono("R1 360° CW  | R2 360° CCW"));
+            telemetry.addLine(muted("Offsets : ") + mono("▲ Auto-Find | ▼ Verify 360°"));
+            telemetry.addLine(muted("Safety  : ") + mono("L1 Stop     | L2 Reset IMU"));
+        }
+
+        telemetry.update();
+    }
+
+    private static String buildProgressBar(double progress01) {
+        double clamped = Range.clip(progress01, 0.0, 1.0);
+        int filled = (int) Math.round(clamped * 10.0);
+        StringBuilder bar = new StringBuilder("[");
+        for (int i = 0; i < 10; i++) {
+            bar.append(i < filled ? '█' : '░');
+        }
+        bar.append(String.format(Locale.US, "] %3d%%", (int) Math.round(clamped * 100.0)));
+        return mono(bar.toString());
+    }
+
+    private static String sectionHeader(String title) {
+        return "<b><font color='" + COLOR_HEADER + "'>━━ " + title + " ━━</font></b>";
+    }
+
+    private static String colorBold(String hexColor, String text) {
+        return "<b><font color='" + hexColor + "'>" + text + "</font></b>";
+    }
+
+    private static String muted(String text) {
+        return "<font color='" + COLOR_MUTED + "'>" + text.replace(" ", "&nbsp;") + "</font>";
+    }
+
+    private static String mono(String text) {
+        return "<tt>" + text.replace(" ", "&nbsp;") + "</tt>";
+    }
+}
