@@ -111,7 +111,7 @@ public class RobotHardware {
              */
             pinpoint.setEncoderDirections(
                     GoBildaPinpointDriver.EncoderDirection.FORWARD,
-                    GoBildaPinpointDriver.EncoderDirection.FORWARD
+                    GoBildaPinpointDriver.EncoderDirection.REVERSED
             );
 
             // Reset position tracking to (0, 0, 0) and recalibrate IMU
