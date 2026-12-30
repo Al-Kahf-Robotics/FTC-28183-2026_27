@@ -4,6 +4,7 @@ import com.qualcomm.hardware.gobilda.GoBildaPinpointDriver;
 import com.qualcomm.robotcore.eventloop.opmode.LinearOpMode;
 import com.qualcomm.robotcore.eventloop.opmode.TeleOp;
 import com.qualcomm.robotcore.hardware.DcMotor;
+import com.qualcomm.robotcore.hardware.Gamepad;
 import com.qualcomm.robotcore.util.ElapsedTime;
 import com.qualcomm.robotcore.util.Range;
 
@@ -20,48 +21,49 @@ import java.util.Locale;
 /**
  * Dedicated Test & Calibration OpMode for GoBilda Pinpoint Odometry Computer ("DeadWheelOdom").
  * All linear measurements and pod offsets are displayed in millimeters (mm).
+ * Button prompts on the Driver Station automatically adapt to PlayStation vs Logitech/Xbox controllers.
  * <p>
- * Movement & Rotation Tests (Gamepad 1 - PlayStation Layout):
- * - Triangle (△) : Drive Forward 1000 mm (1.0 m)
- * - Cross    (✕) : Drive Backward 1000 mm (1.0 m)
- * - Square   (□) : Strafe Left 1000 mm (1.0 m)
- * - Circle   (○) : Strafe Right 1000 mm (1.0 m)
- * - R1           : Rotate 360° Clockwise
- * - R2           : Rotate 360° Counter-Clockwise
+ * Movement & Rotation Tests (Gamepad 1 - PlayStation / Logitech):
+ * - Triangle (△) / Y  : Drive Forward 1000 mm (1.0 m)
+ * - Cross    (✕) / A  : Drive Backward 1000 mm (1.0 m)
+ * - Square   (□) / X  : Strafe Left 1000 mm (1.0 m)
+ * - Circle   (○) / B  : Strafe Right 1000 mm (1.0 m)
+ * - R1 / RB           : Rotate 360° Clockwise
+ * - R2 / RT           : Rotate 360° Counter-Clockwise
  * <p>
- * Pod Offset Calibration & Verification:
+ * Pod Offset Editing, Calibration & Verification:
+ * - D-Pad Left  (◀) : Edit X & Y Offsets manually on Driver Station (▲/▼ adjust, ▶ switch X/Y, ✕/A step 10/1/0.1 mm)
  * - D-Pad Up    (▲) : Auto-Calibrate X & Y Pod Offsets (mm) via 720° motor spin + circle fit
  * - D-Pad Right (▶) : Manual Hand-Pivot Offset Calibration (motors FLOAT; rotate by hand & press ▶ to apply)
  * - D-Pad Down  (▼) : Verify Pod Offsets via 360° Spin-Drift Audit (checks 180° peak vs 360° end drift)
  * <p>
  * Safety & Utility Controls:
- * - L1 or Any Joystick : Immediately cancel active test (restores offsets & BRAKE if calibration cancelled)
- * - L2                 : Stop & Reset Position (0, 0, 0°) and Recalibrate IMU
+ * - L1 / LB or Any Joystick : Immediately cancel active test (restores offsets & BRAKE if calibration cancelled)
+ * - L2 / LT                 : Stop & Reset Position (0, 0, 0°) and Recalibrate IMU
  */
 @TeleOp(name = "Pinpoint Test & Calibration", group = "Test")
 @SuppressWarnings("unused")
 public class PinpointTestOpMode extends LinearOpMode {
 
     private enum AutoTest {
-        NONE("IDLE (Manual Drive)", 0.0, 0.0, 0.0, false),
-        FORWARD_1M("Forward 1000 mm (△)", 1000.0, 0.0, 0.0, false),
-        BACKWARD_1M("Backward 1000 mm (✕)", -1000.0, 0.0, 0.0, false),
-        STRAFE_LEFT_1M("Strafe Left 1000 mm (□)", 0.0, 1000.0, 0.0, false),
-        STRAFE_RIGHT_1M("Strafe Right 1000 mm (○)", 0.0, -1000.0, 0.0, false),
-        ROTATE_CW_360("Rotate 360° CW (R1)", 0.0, 0.0, -360.0, true),
-        ROTATE_CCW_360("Rotate 360° CCW (R2)", 0.0, 0.0, 360.0, true),
-        VERIFY_OFFSETS("Verify Offsets 360° (▼)", 0.0, 0.0, 360.0, true),
-        AUTO_CALIBRATE_OFFSETS("Auto-Find Offsets (▲)", 0.0, 0.0, 720.0, true),
-        MANUAL_CALIBRATE_OFFSETS("Hand-Pivot Offsets (▶)", 0.0, 0.0, 360.0, true);
+        NONE(0.0, 0.0, 0.0, false),
+        FORWARD_1M(1000.0, 0.0, 0.0, false),
+        BACKWARD_1M(-1000.0, 0.0, 0.0, false),
+        STRAFE_LEFT_1M(0.0, 1000.0, 0.0, false),
+        STRAFE_RIGHT_1M(0.0, -1000.0, 0.0, false),
+        ROTATE_CW_360(0.0, 0.0, -360.0, true),
+        ROTATE_CCW_360(0.0, 0.0, 360.0, true),
+        VERIFY_OFFSETS(0.0, 0.0, 360.0, true),
+        AUTO_CALIBRATE_OFFSETS(0.0, 0.0, 720.0, true),
+        MANUAL_CALIBRATE_OFFSETS(0.0, 0.0, 360.0, true),
+        EDIT_OFFSETS(0.0, 0.0, 0.0, false);
 
-        final String label;
         final double deltaForwardMm;
         final double deltaLeftMm;
         final double deltaHeadingDeg;
         final boolean rotationOnly;
 
-        AutoTest(String label, double deltaForwardMm, double deltaLeftMm, double deltaHeadingDeg, boolean rotationOnly) {
-            this.label = label;
+        AutoTest(double deltaForwardMm, double deltaLeftMm, double deltaHeadingDeg, boolean rotationOnly) {
             this.deltaForwardMm = deltaForwardMm;
             this.deltaLeftMm = deltaLeftMm;
             this.deltaHeadingDeg = deltaHeadingDeg;
@@ -183,6 +185,13 @@ public class PinpointTestOpMode extends LinearOpMode {
     private String manualLivePreviewHtml = "";
     private String manualHintHtml = "";
 
+    /* Manual Driver Station offset editor state (D-Pad Left ◀) */
+    private static final double[] EDIT_STEP_SIZES_MM = {10.0, 1.0, 0.1};
+    private int editStepIndex = 0;
+    private boolean editingYAxis = false;
+    private double editXOffsetMm = -40.0;
+    private double editYOffsetMm = -100.0;
+
     @Override
     public void runOpMode() {
         telemetry.setDisplayFormat(Telemetry.DisplayFormat.HTML);
@@ -219,6 +228,7 @@ public class PinpointTestOpMode extends LinearOpMode {
             boolean dpadUpPressed    = gamepad1.dpadUpWasPressed();
             boolean dpadRightPressed = gamepad1.dpadRightWasPressed();
             boolean dpadDownPressed  = gamepad1.dpadDownWasPressed();
+            boolean dpadLeftPressed  = gamepad1.dpadLeftWasPressed();
             boolean l1Pressed        = gamepad1.leftBumperWasPressed();
             boolean l2Pressed        = gamepad1.leftTriggerWasPressed();
 
@@ -229,7 +239,7 @@ public class PinpointTestOpMode extends LinearOpMode {
                     || Math.abs(stickLateral) > STICK_CANCEL_THRESHOLD
                     || Math.abs(stickYaw) > STICK_CANCEL_THRESHOLD;
 
-            // L2: Stop any active test and reset Position & IMU
+            // L2 / LT: Stop any active test and reset Position & IMU
             if (l2Pressed) {
                 if (activeTest != AutoTest.NONE) {
                     cancelActiveTest("CANCELLED (IMU Reset)");
@@ -241,8 +251,14 @@ public class PinpointTestOpMode extends LinearOpMode {
                     lastResultTitleHtml = colorBold(COLOR_HEADER, "Reset Pos &amp; IMU to (0, 0, 0°)");
                     lastResultDetailHtml = "Keep robot stationary until status is READY.";
                 }
+            } else if (activeTest == AutoTest.EDIT_OFFSETS) {
+                if (l1Pressed) {
+                    cancelActiveTest("CANCELLED");
+                } else {
+                    runOffsetEditorStep(dpadLeftPressed, dpadRightPressed, dpadUpPressed, dpadDownPressed, crossPressed);
+                }
             } else if (activeTest != AutoTest.NONE) {
-                // Cancel active test on L1 or manual joystick input
+                // Cancel active test on L1 / LB or manual joystick input
                 if (l1Pressed || stickMoved) {
                     cancelActiveTest("CANCELLED");
                 } else if (activeTest == AutoTest.AUTO_CALIBRATE_OFFSETS) {
@@ -253,8 +269,10 @@ public class PinpointTestOpMode extends LinearOpMode {
                     runMotionTestStep();
                 }
             } else {
-                // Idle: trigger automated test or allow manual joystick driving
-                if (dpadUpPressed) {
+                // Idle: trigger automated test, open offset editor, or allow manual joystick driving
+                if (dpadLeftPressed) {
+                    startOffsetEditor();
+                } else if (dpadUpPressed) {
                     startAutoCalibration();
                 } else if (dpadRightPressed) {
                     startManualCalibration();
@@ -331,6 +349,68 @@ public class PinpointTestOpMode extends LinearOpMode {
         isSettling = false;
         testTimer.reset();
         settleTimer.reset();
+    }
+
+    /**
+     * Opens the on-screen Driver Station offset editor (D-Pad Left ◀).
+     */
+    private void startOffsetEditor() {
+        robot.stop();
+        editXOffsetMm = Math.round(activeXOffsetMm * 10.0) / 10.0;
+        editYOffsetMm = Math.round(activeYOffsetMm * 10.0) / 10.0;
+        editingYAxis = false;
+        activeTest = AutoTest.EDIT_OFFSETS;
+    }
+
+    /**
+     * Processes D-Pad and step-size button taps inside the Driver Station offset editor.
+     */
+    private void runOffsetEditorStep(
+            boolean savePressed,
+            boolean switchAxisPressed,
+            boolean upPressed,
+            boolean downPressed,
+            boolean stepCyclePressed) {
+        robot.stop();
+
+        if (savePressed) {
+            activeXOffsetMm = editXOffsetMm;
+            activeYOffsetMm = editYOffsetMm;
+            if (robot.pinpoint != null) {
+                robot.pinpoint.setOffsets(activeXOffsetMm, activeYOffsetMm, DistanceUnit.MM);
+            }
+            calibratedCodeHint = String.format(
+                    Locale.US,
+                    "pinpoint.setOffsets(%.1f, %.1f, DistanceUnit.MM);",
+                    activeXOffsetMm, activeYOffsetMm
+            );
+            lastResultTitleHtml = colorBold(COLOR_GOOD, String.format(
+                    Locale.US,
+                    "Edited Offsets! X = %+.1f mm | Y = %+.1f mm",
+                    activeXOffsetMm, activeYOffsetMm
+            ));
+            lastResultDetailHtml = "Applied live to Pinpoint • Press ▼ to verify!";
+            activeTest = AutoTest.NONE;
+            return;
+        }
+
+        if (switchAxisPressed) {
+            editingYAxis = !editingYAxis;
+        }
+
+        if (stepCyclePressed) {
+            editStepIndex = (editStepIndex + 1) % EDIT_STEP_SIZES_MM.length;
+        }
+
+        double stepMm = EDIT_STEP_SIZES_MM[editStepIndex];
+        double deltaMm = (upPressed ? stepMm : 0.0) - (downPressed ? stepMm : 0.0);
+        if (deltaMm != 0.0) {
+            if (editingYAxis) {
+                editYOffsetMm = Math.round((editYOffsetMm + deltaMm) * 10.0) / 10.0;
+            } else {
+                editXOffsetMm = Math.round((editXOffsetMm + deltaMm) * 10.0) / 10.0;
+            }
+        }
     }
 
     /**
@@ -759,7 +839,13 @@ public class PinpointTestOpMode extends LinearOpMode {
     private void cancelActiveTest(String reason) {
         robot.stop();
         setDriveZeroPowerBehavior(DcMotor.ZeroPowerBehavior.BRAKE);
-        if (activeTest == AutoTest.AUTO_CALIBRATE_OFFSETS || activeTest == AutoTest.MANUAL_CALIBRATE_OFFSETS) {
+        if (activeTest == AutoTest.EDIT_OFFSETS) {
+            lastResultTitleHtml = colorBold(COLOR_WARN, "Edit Offsets " + reason);
+            lastResultDetailHtml = String.format(
+                    Locale.US, "Kept offsets: X = %+.1f mm, Y = %+.1f mm", activeXOffsetMm, activeYOffsetMm);
+            activeTest = AutoTest.NONE;
+            isSettling = false;
+        } else if (activeTest == AutoTest.AUTO_CALIBRATE_OFFSETS || activeTest == AutoTest.MANUAL_CALIBRATE_OFFSETS) {
             String label = (activeTest == AutoTest.MANUAL_CALIBRATE_OFFSETS) ? "Hand-Pivot " : "Auto-Offsets ";
             restoreBackupOffsets();
             lastResultTitleHtml = colorBold(COLOR_WARN, label + reason);
@@ -825,7 +911,7 @@ public class PinpointTestOpMode extends LinearOpMode {
                         verifyDrift180Mm, verifyPeakDriftMm, endDriftMm
                 ));
             } else {
-                lastResultTitleHtml = activeTest.label + " " + colorBold(badgeColor, "[" + outcome + "]");
+                lastResultTitleHtml = testDisplayLabel(activeTest) + " " + colorBold(badgeColor, "[" + outcome + "]");
                 lastResultDetailHtml = mono(String.format(
                         Locale.US,
                         "ΔFwd %+.1f mm | ΔLeft %+.1f mm | ΔHdg %+.1f°",
@@ -833,7 +919,7 @@ public class PinpointTestOpMode extends LinearOpMode {
                 ));
             }
         } else {
-            lastResultTitleHtml = activeTest.label + " " + colorBold(badgeColor, "[" + outcome + "]");
+            lastResultTitleHtml = testDisplayLabel(activeTest) + " " + colorBold(badgeColor, "[" + outcome + "]");
             lastResultDetailHtml = "";
         }
 
@@ -862,8 +948,9 @@ public class PinpointTestOpMode extends LinearOpMode {
         telemetry.addLine("1. Keep robot still until Sensor says " + colorBold(COLOR_GOOD, "READY") + ".");
         telemetry.addLine("2. Press PLAY, then push by hand to verify:");
         telemetry.addLine("   " + mono("Forward → X increases | Left → Y increases"));
-        telemetry.addLine("3. Press " + colorBold(COLOR_HEADER, "D-Pad Right (▶)") + " to hand-calibrate offsets.");
-        telemetry.addLine("4. Press " + colorBold(COLOR_HEADER, "D-Pad Down  (▼)") + " to verify offsets.");
+        telemetry.addLine("3. Press " + colorBold(COLOR_HEADER, "◀") + " to input offsets, or "
+                + colorBold(COLOR_HEADER, "▶") + " to hand-calibrate.");
+        telemetry.addLine("4. Press " + colorBold(COLOR_HEADER, "▼") + " to verify offsets.");
         telemetry.addLine("");
         telemetry.addLine(colorBold(COLOR_GOOD, "▶ Press PLAY when Sensor is READY"));
         telemetry.update();
@@ -895,8 +982,8 @@ public class PinpointTestOpMode extends LinearOpMode {
             telemetry.addLine("Mode    : " + colorBold(COLOR_GOOD, "IDLE") + " (Manual Joystick Drive)");
         }
 
-        // 3. Live Pose Card (in mm)
-        if (robot.pinpoint != null) {
+        // 3. Live Pose Card (in mm) — omitted during offset editor to keep menu compact
+        if (robot.pinpoint != null && activeTest != AutoTest.EDIT_OFFSETS) {
             Pose2D pose = robot.getPose();
             double unwrappedDeg = robot.pinpoint.getHeading(UnnormalizedAngleUnit.DEGREES);
 
@@ -915,8 +1002,8 @@ public class PinpointTestOpMode extends LinearOpMode {
                     robot.pinpoint.getEncoderX(), robot.pinpoint.getEncoderY())));
         }
 
-        // 4. Last Test Result & Copy-Paste Calibration Line (shown when not in manual hand-pivot)
-        if (activeTest != AutoTest.MANUAL_CALIBRATE_OFFSETS) {
+        // 4. Last Test Result & Copy-Paste Calibration Line (hidden during interactive calibration/editor)
+        if (activeTest != AutoTest.MANUAL_CALIBRATE_OFFSETS && activeTest != AutoTest.EDIT_OFFSETS) {
             telemetry.addLine(sectionHeader("LAST RESULT"));
             telemetry.addLine(lastResultTitleHtml);
             if (!lastResultDetailHtml.isEmpty()) {
@@ -928,15 +1015,21 @@ public class PinpointTestOpMode extends LinearOpMode {
             }
         }
 
-        // 5. Clear Control Guide (shown when idle so active-test instructions stay front & center)
+        // 5. Dynamic Control Guide (adapts automatically to PlayStation vs Logitech/Xbox controller)
         if (activeTest == AutoTest.NONE) {
-            telemetry.addLine(sectionHeader("CONTROLS (GAMEPAD 1)"));
-            telemetry.addLine(muted("Drive 1m  : ") + mono("△ Forward   | ✕ Backward"));
-            telemetry.addLine(muted("Strafe 1m : ") + mono("□ Left      | ○ Right"));
-            telemetry.addLine(muted("Turn 360° : ") + mono("R1 CW       | R2 Counter-CW"));
-            telemetry.addLine(muted("Calibrate : ") + mono("▶ Hand-Pivot (Best) | ▲ Auto-Spin"));
-            telemetry.addLine(muted("Check Fit : ") + mono("▼ Verify 360° Spin-Drift"));
-            telemetry.addLine(muted("Utility   : ") + mono("L1 Stop     | L2 Reset Pos &amp; IMU"));
+            telemetry.addLine(sectionHeader("CONTROLS (" + controllerLayoutName() + ")"));
+            telemetry.addLine(muted("Drive 1m  : ")
+                    + mono(String.format(Locale.US, "%-2s Forward   | %-2s Backward", btnTop(), btnBottom())));
+            telemetry.addLine(muted("Strafe 1m : ")
+                    + mono(String.format(Locale.US, "%-2s Left      | %-2s Right", btnLeft(), btnRight())));
+            telemetry.addLine(muted("Turn 360° : ")
+                    + mono(String.format(Locale.US, "%-2s CW        | %-2s Counter-CW", btnRightBumper(), btnRightTrigger())));
+            telemetry.addLine(muted("Offsets   : ")
+                    + mono("◀ Edit | ▶ Hand-Pivot | ▲ Auto"));
+            telemetry.addLine(muted("Check Fit : ")
+                    + mono("▼ Verify 360° Spin-Drift"));
+            telemetry.addLine(muted("Utility   : ")
+                    + mono(String.format(Locale.US, "%-2s Stop      | %-2s Reset Pos &amp; IMU", btnLeftBumper(), btnLeftTrigger())));
         }
 
         telemetry.update();
@@ -946,7 +1039,38 @@ public class PinpointTestOpMode extends LinearOpMode {
      * Renders step-by-step instructions and live metrics for whichever test is currently active.
      */
     private void renderActiveTestCard() {
-        telemetry.addLine("Mode    : " + colorBold(COLOR_HEADER, "▶ " + activeTest.label));
+        telemetry.addLine("Mode    : " + colorBold(COLOR_HEADER, "▶ " + testDisplayLabel(activeTest)));
+
+        if (activeTest == AutoTest.EDIT_OFFSETS) {
+            telemetry.addLine(sectionHeader("EDIT POD OFFSETS (mm)"));
+            String xRow = mono(String.format(Locale.US, "X Offset (+Left/-Right): %+7.1f mm", editXOffsetMm));
+            String yRow = mono(String.format(Locale.US, "Y Offset (+Fwd /-Back ): %+7.1f mm", editYOffsetMm));
+            if (!editingYAxis) {
+                telemetry.addLine(colorBold(COLOR_GOOD, "▶ ") + colorBold(COLOR_GOOD, xRow)
+                        + colorBold(COLOR_WARN, " ◀"));
+                telemetry.addLine(mono("  ") + yRow);
+            } else {
+                telemetry.addLine(mono("  ") + xRow);
+                telemetry.addLine(colorBold(COLOR_GOOD, "▶ ") + colorBold(COLOR_GOOD, yRow)
+                        + colorBold(COLOR_WARN, " ◀"));
+            }
+
+            String step10 = (editStepIndex == 0) ? colorBold(COLOR_HEADER, "[10 mm]")  : muted("10 mm");
+            String step1  = (editStepIndex == 1) ? colorBold(COLOR_HEADER, "[1 mm]")   : muted("1 mm");
+            String step01 = (editStepIndex == 2) ? colorBold(COLOR_HEADER, "[0.1 mm]") : muted("0.1 mm");
+            telemetry.addLine("Step    : " + step10 + "   " + step1 + "   " + step01);
+
+            double curStep = EDIT_STEP_SIZES_MM[editStepIndex];
+            telemetry.addLine("• " + colorBold(COLOR_HEADER, mono("▲ / ▼"))
+                    + mono(String.format(Locale.US, " : Adjust (%+.1f / %+.1f mm)", curStep, -curStep)));
+            telemetry.addLine("• " + colorBold(COLOR_HEADER, mono("▶    "))
+                    + mono(" : Switch between X and Y"));
+            telemetry.addLine("• " + colorBold(COLOR_HEADER, mono(String.format(Locale.US, "%-5s", btnBottom())))
+                    + mono(" : Cycle step (10 / 1 / 0.1 mm)"));
+            telemetry.addLine(colorBold(COLOR_GOOD, "▶ Press D-Pad Left (◀) to SAVE &amp; APPLY"));
+            telemetry.addLine(colorBold(COLOR_WARN, "✕ Press " + btnLeftBumper() + " to CANCEL"));
+            return;
+        }
 
         if (activeTest == AutoTest.MANUAL_CALIBRATE_OFFSETS) {
             telemetry.addLine(sectionHeader("HAND-PIVOT INSTRUCTIONS"));
@@ -978,7 +1102,7 @@ public class PinpointTestOpMode extends LinearOpMode {
                 telemetry.addLine(manualHintHtml);
             }
             telemetry.addLine(colorBold(COLOR_GOOD, "▶ Press D-Pad Right (▶) to SAVE &amp; APPLY"));
-            telemetry.addLine(colorBold(COLOR_WARN, "✕ Press L1 to CANCEL (restores old offsets)"));
+            telemetry.addLine(colorBold(COLOR_WARN, "✕ Press " + btnLeftBumper() + " to CANCEL (restores old offsets)"));
             return;
         }
 
@@ -1001,7 +1125,44 @@ public class PinpointTestOpMode extends LinearOpMode {
                     Locale.US, "Fwd %+.0f mm | Left %+.0f mm | Hdg %+.1f°",
                     remForwardMm, remLeftMm, remHeadingDeg)));
         }
-        telemetry.addLine(colorBold(COLOR_WARN, "▶▶ Press L1 or move any stick to STOP ◀◀"));
+        telemetry.addLine(colorBold(COLOR_WARN, "▶▶ Press " + btnLeftBumper() + " or move any stick to STOP ◀◀"));
+    }
+
+    /* Dynamic Gamepad 1 button labels (PlayStation default vs Logitech/Xbox) */
+
+    private boolean isXboxOrLogitechLayout() {
+        Gamepad.Type type = gamepad1.type();
+        return type == Gamepad.Type.LOGITECH_F310 || type == Gamepad.Type.XBOX_360;
+    }
+
+    private String controllerLayoutName() {
+        return isXboxOrLogitechLayout() ? "LOGITECH / XBOX" : "PLAYSTATION";
+    }
+
+    private String btnTop()          { return isXboxOrLogitechLayout() ? "Y"  : "△"; }
+    private String btnBottom()       { return isXboxOrLogitechLayout() ? "A"  : "✕"; }
+    private String btnLeft()         { return isXboxOrLogitechLayout() ? "X"  : "□"; }
+    private String btnRight()        { return isXboxOrLogitechLayout() ? "B"  : "○"; }
+    private String btnRightBumper()  { return isXboxOrLogitechLayout() ? "RB" : "R1"; }
+    private String btnRightTrigger() { return isXboxOrLogitechLayout() ? "RT" : "R2"; }
+    private String btnLeftBumper()   { return isXboxOrLogitechLayout() ? "LB" : "L1"; }
+    private String btnLeftTrigger()  { return isXboxOrLogitechLayout() ? "LT" : "L2"; }
+
+    private String testDisplayLabel(AutoTest test) {
+        switch (test) {
+            case FORWARD_1M:               return "Forward 1000 mm (" + btnTop() + ")";
+            case BACKWARD_1M:              return "Backward 1000 mm (" + btnBottom() + ")";
+            case STRAFE_LEFT_1M:           return "Strafe Left 1000 mm (" + btnLeft() + ")";
+            case STRAFE_RIGHT_1M:          return "Strafe Right 1000 mm (" + btnRight() + ")";
+            case ROTATE_CW_360:            return "Rotate 360° CW (" + btnRightBumper() + ")";
+            case ROTATE_CCW_360:           return "Rotate 360° CCW (" + btnRightTrigger() + ")";
+            case VERIFY_OFFSETS:           return "Verify Offsets 360° (▼)";
+            case AUTO_CALIBRATE_OFFSETS:   return "Auto-Find Offsets (▲)";
+            case MANUAL_CALIBRATE_OFFSETS: return "Hand-Pivot Offsets (▶)";
+            case EDIT_OFFSETS:             return "Edit Offsets (◀)";
+            case NONE:
+            default:                       return "IDLE (Manual Drive)";
+        }
     }
 
     private static String buildProgressBar(double progress01) {
